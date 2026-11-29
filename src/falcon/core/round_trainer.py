@@ -74,6 +74,8 @@ class RoundTrainer:
         self.rounds_accepted = 0
         self.best_round = 0         # last round in which a group was promoted
         self.stall = 0              # consecutive rejected rounds
+        self.frozen_stall = 0       # consecutive rejected rounds on unchanged data (frozen_patience_rounds)
+        self._data_key = None       # (simulations so far, training rows, validation rows) of the last round
         self.total_epochs = 0
         self.total_steps = 0
         self.best_val_loss: Optional[float] = None  # best network, latest acceptance test
@@ -175,7 +177,7 @@ class RoundTrainer:
                 # grow until a discard sweep makes room, so the wait ends there
                 while (not self.stopped and buffer.get_stats()["total_length"] < sims_target
                        and buffer.can_grow()):
-                    time.sleep(0.5)
+                    time.sleep(0.05)
                 self.status = "training"
                 if self.stopped:
                     break
@@ -190,6 +192,12 @@ class RoundTrainer:
                 )
                 time.sleep(1.0)
                 continue
+
+            # Same data as the last round: no new simulation arrived and no sweep discarded any
+            stats = buffer.get_stats() if hasattr(buffer, "get_stats") else {}
+            data_key = (stats.get("total_length"), train_cache.count, val_cache.count)
+            frozen = data_key == self._data_key
+            self._data_key = data_key
 
             self.round += 1
             train_batches = max(1, train_cache.count // cfg.batch_size)
@@ -223,12 +231,14 @@ class RoundTrainer:
 
             if accepted:
                 self.stall = 0
+                self.frozen_stall = 0
                 if cfg.discard_samples and not self.stopped:  # graceful stop: no sweep
                     train_cache.refresh()
                     val_cache.refresh()
                     record.update(self._discard_sweep(train_cache, val_cache))
             else:
                 self.stall += 1
+                self.frozen_stall = self.frozen_stall + 1 if frozen else 0
             self._log_round(record, buffer)
             if cfg.wait_for_sims and not self.stopped:
                 # The proposal is published: the next round waits for this many
@@ -239,6 +249,10 @@ class RoundTrainer:
                 break
             if self.stall >= cfg.patience_rounds:
                 info(f"Training finished: {self.stall} rejected rounds in a row.")
+                break
+            if cfg.frozen_patience_rounds and self.frozen_stall >= cfg.frozen_patience_rounds:
+                info(f"Training finished: {self.frozen_stall} rejected rounds in a row on unchanged data "
+                     f"(full buffer, frozen_patience_rounds={cfg.frozen_patience_rounds}).")
                 break
             if cfg.max_rounds and self.round >= cfg.max_rounds:
                 info(f"Training finished: reached max_rounds={cfg.max_rounds}.")
@@ -316,19 +330,28 @@ class RoundTrainer:
         return last_validated
 
     def _train_epoch(self, train_cache) -> Optional[Dict[str, float]]:
-        """One shuffled pass over the training set; None if interrupted."""
+        """One shuffled pass over the training set; None if interrupted.
+
+        ``train_step`` may return floats or 0-d tensors. Tensors are summed on their device and brought to the
+        host only for the per-step log (``log_every_steps``) and once at the end of the epoch.
+        """
+        every = self.config.log_every_steps
         sums, num_batches = {}, 0
         for batch in train_cache.iter_batches(self.config.batch_size, shuffle=True, drop_last=True):
             self._record_ids("train_ids", batch)
             metrics = self.model.train_step(batch)
             for k, v in metrics.items():
                 sums[k] = sums.get(k, 0.0) + v
-                log({f"train:{k}": v})
+            if every and self.total_steps % every == 0:
+                log({f"train:{k}": float(v) for k, v in metrics.items()})
             num_batches += 1
             self.total_steps += 1
             if self.stopped:
                 return None
-        return {k: v / num_batches for k, v in sums.items()}
+        means = {k: float(v) / num_batches for k, v in sums.items()}
+        if not every:
+            log({f"train:{k}": v for k, v in means.items()})
+        return means
 
     @property
     def _val_batch_size(self) -> int:
@@ -349,8 +372,8 @@ class RoundTrainer:
         return {k: v / num_samples for k, v in sums.items()}
 
     def _record_ids(self, key: str, batch) -> None:
-        ts = time.time()
-        self.history[key].extend((ts, i) for i in batch._ids.tolist())
+        # one (time, ids) record per batch; expanded to (time, id) rows only when the history is saved
+        self.history[key].append((time.time(), np.asarray(batch._ids)))
 
     def _accept_round(self, val_cache, baseline):
         """Validate the round's candidate and promote the groups that beat the best.
@@ -473,6 +496,8 @@ class RoundTrainer:
             parts.append(f"discarded train={record['n_discarded_train']} val={record['n_discarded_val']}")
         if not record["accepted"]:
             parts.append(f"rejected in a row={self.stall}/{self.config.patience_rounds}")
+            if self.config.frozen_patience_rounds and self.frozen_stall:
+                parts.append(f"on unchanged data={self.frozen_stall}/{self.config.frozen_patience_rounds}")
         log(metrics)
         info(" | ".join(parts))
         self.history["rounds"].append(record)
@@ -519,7 +544,13 @@ class RoundTrainer:
         for key in ("epochs", "train_loss", "val_loss", "n_samples", "elapsed_min"):
             arrays[key] = np.asarray(self.history[key], dtype=float)
         for key in ("train_ids", "val_ids"):
-            arrays[key] = np.asarray(self.history[key], dtype=float).reshape(-1, 2)
+            records = self.history[key]
+            if records:
+                ts = np.concatenate([np.full(len(ids), t, dtype=float) for t, ids in records])
+                ids = np.concatenate([np.asarray(ids, dtype=float) for _, ids in records])
+                arrays[key] = np.stack([ts, ids], axis=1)
+            else:
+                arrays[key] = np.zeros((0, 2))
         for key, values in self.model.history.items():
             if values:
                 arrays[f"model/{key}"] = np.stack([np.asarray(v) for v in values])

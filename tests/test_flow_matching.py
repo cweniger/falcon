@@ -362,3 +362,73 @@ def test_ladder_state_survives_export_and_the_checkpoint_file(tmp_path):
     assert (restored.inner, restored.outer, restored.stack) == (ladder.inner, ladder.outer, ladder.stack)
     u = torch.randn(1000, 2, dtype=torch.float64)
     torch.testing.assert_close(restored.cut("r002", u), ladder.cut("r002", u))
+
+
+# ==================== Ladder speed options ====================
+
+
+def _fast_ladder(**overrides):
+    config = LadderConfig(n_region=20000, n_mout=20000, **overrides)
+    return RegionLadder(config, lambda r: _pair(float(r["c"]["sigma"]), float(r["m"]["sigma"])), 2, "cpu")
+
+
+def _contracted_twice_with(ladder, sigma_m):
+    torch.manual_seed(0)
+    ladder.step(_pair(0.3), _trees(0.3))
+    # The current marginal flow (sigma_m) is narrower than the prior that proposed the outer region r001
+    assert ladder.step(_pair(0.1, sigma_m), _trees(0.1, sigma_m)) == "CONTRACT"
+    return ladder
+
+
+def test_propose_current_keeps_the_target_and_raises_the_acceptance():
+    accept = {}
+    for current in (False, True):
+        ladder = _contracted_twice_with(_fast_ladder(propose_current=current), 0.4)
+        assert (ladder.proposer is not None) == current
+        rates = []
+        torch.manual_seed(1)
+        fill = ladder._fill
+        ladder._fill = lambda pool: (rates.append(len(pool["u"])), fill(pool), rates.append(len(pool["u"])))
+        u, log_prob = ladder.sample(3000)
+        accept[current] = (rates[1] - rates[0]) / ladder.config.n_region
+        r2 = _radius2(ladder.regions["r001"], 0.3)
+        assert (u.pow(2).sum(1) < r2).all()
+        torch.testing.assert_close(log_prob, log_normal(u) - math.log(ladder.volume("r001")))
+        expected = 2 - r2 * math.exp(-r2 / 2) / (1 - math.exp(-r2 / 2))
+        assert float(u.pow(2).sum(1).mean()) == pytest.approx(expected, rel=0.05)
+    # Own flow (the prior) accepts 1 - exp(-r2/2) = 0.58; half the draws now come from N(0, 0.4^2), all inside
+    assert accept[True] > 1.25 * accept[False]
+
+
+def test_proposer_travels_with_the_export_and_expand_drops_it():
+    ladder = _contracted_twice_with(_fast_ladder(propose_current=True), 0.4)
+    assert ladder.proposer == {"flows": "r002", "for": "r001"}
+    restored = _fast_ladder(propose_current=True)
+    restored.load(ladder.export(full=False))
+    assert restored.proposer == ladder.proposer
+    assert restored._current_pair("r001").marginal.sigma == 0.4
+    assert restored._current_pair("r002") is None
+    assert ladder.step(_pair(1.0), _trees(1.0)) == "EXPAND"
+    assert ladder.proposer is None and "proposer" not in ladder.export(full=False)
+
+
+def test_reused_mout_draws_mint_the_same_region():
+    plain = _contracted_twice_with(_fast_ladder(), 1.0)
+    reused = _contracted_twice_with(_fast_ladder(reuse_mout_draws=True), 1.0)
+    a, b = plain.regions["r002"], reused.regions["r002"]
+    assert b["thr"] == pytest.approx(a["thr"], abs=0.3)
+    assert b["V"] == pytest.approx(1 - math.exp(-_radius2(b, 0.1) / 2), rel=0.05)
+    assert b["R"] == pytest.approx(a["R"], rel=0.1)
+    assert reused._mout_draws is None
+
+
+def test_mint_stops_adding_draws_when_the_ess_target_is_out_of_reach():
+    ladder = _fast_ladder(v_min_ess=1e9, v_max_draws=400000, ess_bail_factor=0.5, ess_bail_min_draws=60000)
+    torch.manual_seed(0)
+    assert ladder.step(_pair(0.3), _trees(0.3)).startswith("hold (R_ess")
+    off = _fast_ladder(v_min_ess=1e9, v_max_draws=100000)
+    torch.manual_seed(0)
+    stats = off.mint(_pair(0.3), leak(4.0), PRIOR)
+    assert stats["draws"] == 100000 and not stats["bailed"]
+    stats = ladder.mint(_pair(0.3), leak(4.0), PRIOR)
+    assert stats["draws"] == 60000 and stats["bailed"]

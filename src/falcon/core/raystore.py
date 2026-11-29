@@ -652,9 +652,11 @@ class CachedDataLoader:
         new_tensors, checkout = self._checkout_and_fetch(self.active_ids.copy())
         self._apply_fetch(new_tensors, checkout)
 
-    def _batch(self, rows):
-        """Batch object for the given row indices of the stacked arrays."""
-        ids = self._stacked_ids[rows.cpu().numpy()]
+    def _batch(self, rows, rows_host=None):
+        """Batch object for the given row indices of the stacked arrays (``rows_host``: the same on the host)."""
+        if rows_host is None:
+            rows_host = rows.cpu().numpy()
+        ids = self._stacked_ids[rows_host]
         return Batch(ids, _LazyRows(self._arrays, rows), self.dataset_manager)
 
     def sample_batch(self, batch_size):
@@ -677,8 +679,10 @@ class CachedDataLoader:
             rows = rows[torch.randperm(self.count, device=self.device)]
         num_full = self.count // batch_size
         num_batches = num_full if drop_last and num_full > 0 else -(-self.count // batch_size)
+        rows_host = rows.cpu().numpy()  # one transfer per pass, not one per batch
         for b in range(num_batches):
-            yield self._batch(rows[b * batch_size:(b + 1) * batch_size])
+            sl = slice(b * batch_size, (b + 1) * batch_size)
+            yield self._batch(rows[sl], rows_host[sl])
 
 
 class BufferView:

@@ -392,3 +392,27 @@ def test_graceful_stop_does_not_move_the_proposal():
 
     assert model.round_end == []
     assert "groups" in trainer.published[-1] and "proposal" not in trainer.published[-1]
+
+
+def test_frozen_patience_stops_rejected_rounds_on_unchanged_data():
+    # FakeBuffer never grows: every round after the first trains on the data of the round before
+    model = ToyModel(_parabola, patience_rounds=5, frozen_patience_rounds=2)
+    trainer, _ = _train(model)
+    assert [r["accepted"] for r in trainer.history["rounds"]] == [True, False, False]
+    assert trainer.stall == 2 and trainer.frozen_stall == 2
+
+
+def test_frozen_patience_ignores_rounds_with_new_simulations():
+    class GrowingBuffer(FakeBuffer):
+        def __init__(self):
+            super().__init__()
+            self.n = 15
+
+        def get_stats(self):
+            self.n += 1  # a new simulation arrived before every round
+            return {"total_length": self.n}
+
+    model = ToyModel(_parabola, patience_rounds=3, frozen_patience_rounds=1)
+    trainer, _ = _train(model, GrowingBuffer())
+    assert [r["accepted"] for r in trainer.history["rounds"]] == [True, False, False, False]
+    assert trainer.frozen_stall == 0
