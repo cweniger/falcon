@@ -76,6 +76,7 @@ class RoundTrainer:
         self.stall = 0              # consecutive rejected rounds
         self.frozen_stall = 0       # consecutive rejected rounds on unchanged data (frozen_patience_rounds)
         self._data_key = None       # (simulations so far, training rows, validation rows) of the last round
+        self.checkpoint_dir: Optional[Path] = None  # set: write the checkpoint after every round that changed it
         self.total_epochs = 0
         self.total_steps = 0
         self.best_val_loss: Optional[float] = None  # best network, latest acceptance test
@@ -240,6 +241,13 @@ class RoundTrainer:
                 self.stall += 1
                 self.frozen_stall = self.frozen_stall + 1 if frozen else 0
             self._log_round(record, buffer)
+            if self.checkpoint_dir is not None and (promoted or proposal):
+                # per-round checkpoint, so that a crash (e.g. CUDA OOM) can resume with `falcon launch -o <run dir>`
+                # from the last promoted state instead of round 1; the end-of-run save still happens as before
+                try:
+                    self.save(self.checkpoint_dir)
+                except Exception as exc:  # never let checkpointing stop training
+                    warning(f"per-round checkpoint to {self.checkpoint_dir} failed: {exc!r}")
             if cfg.wait_for_sims and not self.stopped:
                 # The proposal is published: the next round waits for this many
                 # samples drawn from it

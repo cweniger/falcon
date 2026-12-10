@@ -447,6 +447,9 @@ class TrainActor:
     def load(self, node_dir):
         return self.trainer.load(Path(node_dir))
 
+    def set_checkpoint_dir(self, node_dir):
+        self.trainer.checkpoint_dir = Path(node_dir) if node_dir is not None else None
+
     # ==================== Control ====================
 
     @ray.method(concurrency_group="control")
@@ -960,6 +963,11 @@ class DeployedGraph:
 
         info("")
         info("Starting analysis.")
+
+        # Per-round checkpoints next to the end-of-run ones (graph_path/<node>), read back by the resume above
+        if graph_path is not None:
+            gp = Path(graph_path).expanduser().resolve()
+            ray.get([t.set_checkpoint_dir.remote(gp / name) for name, t in self.trainers.items()])
 
         # Training - start all train actors; each publishes to its node's sample actors
         train_futures = {}  # Map future -> node_name for completion tracking
