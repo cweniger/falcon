@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 import ray
@@ -537,11 +538,20 @@ class SamplePool:
 
 
 class DeployedGraph:
-    def __init__(self, graph, import_dirs=None, log_config=None, train=True):
+    def __init__(self, graph, import_dirs=None, log_config=None, train=True, constraint=None):
         """Deploy a graph as Ray actors.
 
         Every node gets ``num_actors`` sample actors; estimator nodes also get
         one train actor, unless ``train`` is False (sampling only).
+
+        ``constraint`` (optional; the top-level ``constraint:`` of a config) restricts the joint
+        distribution of the latent nodes to a subset: a callable, or a ``_target_`` spec of one,
+        with an attribute ``nodes`` (names of parentless estimator nodes) that maps
+        ``{node: values (n, ...)}`` to a boolean mask (n,). Latent draws outside the subset are
+        dropped before anything is simulated -- initial (prior) samples, proposal samples and
+        posterior samples alike -- so the training data follow the product of the node
+        proposals restricted to the subset (e.g. the ordered merger times of N exchangeable
+        sources, which breaks their label switching while every node keeps an independent prior).
 
         Note: This class uses falcon.info(), falcon.warning() etc. for logging.
         These functions use the module-level logger set by cli.py via set_logger().
@@ -553,8 +563,97 @@ class DeployedGraph:
         self.samplers: Dict[str, SamplePool] = {}
         self.trainers: Dict[str, object] = {}  # node name -> TrainActor handle
         self._dataset_manager_actor = None
+        self._constraint = self._build_constraint(constraint)
+        self._constraint_rate = 1.0   # running acceptance rate: sets the oversampling of the next draw
 
         self.deploy_nodes()
+
+    # ==================== Constraint on the latent nodes ====================
+
+    def _build_constraint(self, spec):
+        if spec is None:
+            return None
+        if callable(spec):
+            fn = spec
+        else:
+            spec = dict(spec)
+            target = spec.pop("_target_", None)
+            if not target:
+                raise ValueError("constraint: needs a _target_")
+            for p in self.import_dirs:
+                resolved = str(Path(p).resolve())
+                if resolved not in sys.path:
+                    sys.path.insert(0, resolved)
+            fn = LazyLoader(target)(**spec)
+        nodes = list(getattr(fn, "nodes", None) or [])
+        if not nodes:
+            raise ValueError("constraint: the callable needs a non-empty attribute `nodes`")
+        for n in nodes:
+            node = self.graph.node_dict.get(n)
+            if node is None or node.estimator_cls is None:
+                raise ValueError(f"constraint: '{n}' is not an estimator node of the graph")
+            if self.graph.get_parents(n):
+                raise ValueError(f"constraint: node '{n}' has parents; only parentless latent nodes are supported")
+        info(f"Constraint on the latent nodes {nodes}: {type(fn).__name__}")
+        return fn
+
+    def _constraint_mask(self, sample_refs) -> np.ndarray:
+        values = {n: np.stack(ray.get([d[f"{n}.value"] for d in sample_refs])) for n in self._constraint.nodes}
+        mask = np.asarray(self._constraint(values), dtype=bool).reshape(-1)
+        if len(mask) != len(sample_refs):
+            raise ValueError(f"constraint returned {len(mask)} flags for {len(sample_refs)} samples")
+        return mask
+
+    def _sample_constrained(self, num_samples, draw, what="samples"):
+        """``draw(m)`` -> m per-sample ref dicts; keep those inside the constraint until ``num_samples``.
+
+        Rows are i.i.d., so drawing more than needed and keeping the first accepted ones leaves the
+        restricted distribution unchanged. The draw size follows the running acceptance rate.
+        """
+        if self._constraint is None or num_samples <= 0:
+            return draw(num_samples)
+        kept, drawn, accepted, empty = [], 0, 0, 0
+        while len(kept) < num_samples:
+            need = num_samples - len(kept)
+            m = int(min(math.ceil(1.2 * need / max(self._constraint_rate, 1e-3)) + 16, 200 * need + 16))
+            refs = draw(m)
+            mask = self._constraint_mask(refs)
+            drawn += len(refs)
+            accepted += int(mask.sum())
+            kept.extend(r for r, k in zip(refs, mask) if k)
+            rate = float(mask.mean()) if len(mask) else 0.0
+            self._constraint_rate = max(rate, 1e-3)
+            empty = empty + 1 if rate == 0.0 else 0
+            if empty >= 20:
+                raise RuntimeError(f"constraint: no {what} accepted in 20 draws in a row ({drawn} drawn)")
+        if accepted < drawn:
+            info(f"Constraint: {num_samples} {what} kept; {accepted} of {drawn} draws inside "
+                 f"(acceptance {accepted / drawn:.3f})")
+        return kept[:num_samples]
+
+    def _latent_nodes(self):
+        return {n.name for n in self.graph.node_list if n.estimator_cls is not None}
+
+    def _simulate_latents(self, latent_refs):
+        """Forward-simulate every other node from given latent draws (per-sample ref dicts)."""
+        latent_nodes = self._latent_nodes()
+        condition_refs = {k: v for k, v in self._extract_value_refs(latent_refs).items() if k in latent_nodes}
+        sample_refs = self._execute_graph(len(latent_refs), self.graph.forward_order, condition_refs, "sample")
+        # Only the latent values come from the draws; deterministic intermediates (e.g. tokens) were
+        # re-simulated above and must not be overwritten with observation-based values.
+        for i, lat in enumerate(latent_refs):
+            sample_refs[i].update({k: v for k, v in lat.items() if k.split(".")[0] in latent_nodes})
+        return sample_refs
+
+    def _prior_samples(self, num_samples):
+        """Forward samples of the whole graph, with the latent draws restricted by the constraint."""
+        if self._constraint is None:
+            return self.sample(num_samples)
+        latent_nodes = self._latent_nodes()
+        order = [n for n in self.graph.forward_order if n in latent_nodes]
+        latents = self._sample_constrained(
+            num_samples, lambda m: self._execute_graph(m, order, {}, "sample"), "prior samples")
+        return self._simulate_latents(latents)
 
     def _actor_options(self):
         """(sample_options, train_options) per node; train options only if training."""
@@ -796,10 +895,11 @@ class DeployedGraph:
         Returns:
             List[Dict[str, ObjectRef]]: One dict per sample with refs to all node values
         """
-        condition_refs = self._arrays_to_condition_refs(conditions, num_samples) if conditions else {}
-        return self._execute_graph(
-            num_samples, self.graph.backward_order, condition_refs, "sample_posterior",
-        )
+        def draw(m):
+            condition_refs = self._arrays_to_condition_refs(conditions, m) if conditions else {}
+            return self._execute_graph(m, self.graph.backward_order, condition_refs, "sample_posterior")
+
+        return self._sample_constrained(num_samples, draw, "posterior samples")
 
     def sample_proposal(self, num_samples, conditions=None):
         """Run proposal sampling through the inference graph.
@@ -957,7 +1057,7 @@ class DeployedGraph:
         if num_to_generate > 0:
             info(f"Generating {num_to_generate} initial samples...")
             # sample() returns List[Dict[str, ObjectRef]], nodes handle chunking
-            sample_refs = self.sample(num_to_generate)
+            sample_refs = self._prior_samples(num_to_generate)
             ray.get(dataset_manager.append_refs.remote(sample_refs))
         info(f"Initial samples ready ({num_loaded} loaded, {num_to_generate} generated)")
 
@@ -990,7 +1090,6 @@ class DeployedGraph:
         last_status_log = time.time()
         STATUS_LOG_INTERVAL = 60  # seconds
 
-        latent_nodes = {n.name for n in self.graph.node_list if n.estimator_cls is not None}
         train_future_list = list(train_futures.keys())
         stop_requested = False
         pending_append = None
@@ -1021,25 +1120,11 @@ class DeployedGraph:
                 if num_new_samples > 0:
                     # Proposals come from the sample actors, which run
                     # independently of training.
-                    proposal_refs = self.sample_proposal(num_new_samples, observations)
-                    condition_refs = self._extract_value_refs(proposal_refs)
-                    # Only keep latent nodes (with estimators) from proposal.
-                    # Deterministic intermediates and observed nodes must be
-                    # re-simulated to maintain data consistency.
-                    condition_refs = {k: v for k, v in condition_refs.items()
-                                      if k in latent_nodes}
-                    sample_refs = self._execute_graph(
-                        num_new_samples, self.graph.forward_order, condition_refs, "sample"
-                    )
-                    # Only merge latent node values from proposal into
-                    # sample_refs.  Deterministic intermediates (e.g. tokens)
-                    # were correctly re-simulated in _execute_graph above and
-                    # must not be overwritten with observation-based values.
-                    for i, prop_ref in enumerate(proposal_refs):
-                        sample_refs[i].update(
-                            {k: v for k, v in prop_ref.items()
-                             if k.split(".")[0] in latent_nodes}
-                        )
+                    # Proposal draws of the latent nodes (inside the constraint, if any);
+                    # deterministic intermediates and observed nodes are re-simulated.
+                    proposal_refs = self._sample_constrained(
+                        num_new_samples, lambda m: self.sample_proposal(m, observations), "proposal samples")
+                    sample_refs = self._simulate_latents(proposal_refs)
                     # Pipeline the append: block on the *previous* one, then
                     # fire this one and let it overlap the next simulation.
                     if pending_append is not None:

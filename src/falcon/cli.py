@@ -309,6 +309,14 @@ class _GracefulShutdown:
         return self._stopping
 
 
+def _OmegaConf_container(value):
+    """A config section as plain Python (dict / list / scalar); None stays None."""
+    if value is None:
+        return None
+    from omegaconf import OmegaConf
+    return OmegaConf.to_container(value, resolve=True) if OmegaConf.is_config(value) else value
+
+
 def _fmt_duration(seconds):
     """Format a duration in seconds as e.g. '4m 23s' or '1h 02m 05s'."""
     seconds = int(round(seconds))
@@ -607,6 +615,7 @@ def _run_pipeline(
             graph,
             import_dirs=path_cfg["imports"],
             log_config=logging_cfg,
+            constraint=_OmegaConf_container(cfg.get("constraint")),
         )
         if on_deployed is not None:
             on_deployed(deployed_graph)
@@ -865,6 +874,7 @@ def sample_mode(cfg, sample_type: str) -> None:
         import_dirs=path_cfg["imports"],
         log_config=logging_cfg,
         train=False,
+        constraint=_OmegaConf_container(cfg.get("constraint")),
     )
 
     if sample_type == "prior":
