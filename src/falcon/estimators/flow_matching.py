@@ -408,6 +408,14 @@ class FlowMatching(TorchModel):
         ess_factor: Extend the pool of weighted region draws until its
             effective sample size is this many times the draws taken from it.
         readout_draws: Draws used to set the posterior truncation.
+        frozen_patience_rounds: Stop after this many rejected rounds in a row on unchanged data (a full
+            buffer); 0 = off.
+        propose_current, propose_current_frac: After a contraction, take this fraction of the outer region's
+            proposal draws from the current marginal flow (the rest from the region's own), weighted by prior
+            over the mixture: same target, higher acceptance.
+        reuse_mout_draws: Minting reuses the draws of the same round's mass-outside estimate.
+        ess_bail_factor, ess_bail_min_draws: Minting stops adding draws once ``R_ess`` extrapolated to
+            ``v_max_draws`` stays below ``ess_bail_factor * v_min_ess`` (0 = off).
     """
 
     def __init__(
@@ -463,6 +471,13 @@ class FlowMatching(TorchModel):
         max_sample_passes: int = 64,
         ess_factor: float = 4.0,
         readout_draws: int = 65536,
+        # Speed options (off by default; see LadderConfig and RoundConfig)
+        frozen_patience_rounds: int = 0,
+        propose_current: bool = False,
+        propose_current_frac: float = 0.5,
+        reuse_mout_draws: bool = False,
+        ess_bail_factor: float = 0.0,
+        ess_bail_min_draws: int = 262144,
     ):
         if embedding_epochs is not None and embedding_epochs < 0:
             raise ValueError(f"embedding_epochs must be None or >= 0, got {embedding_epochs}")
@@ -510,6 +525,12 @@ class FlowMatching(TorchModel):
         self.max_sample_passes = max_sample_passes
         self.ess_factor = ess_factor
         self.readout_draws = readout_draws
+        self.frozen_patience_rounds = frozen_patience_rounds
+        self.propose_current = propose_current
+        self.propose_current_frac = propose_current_frac
+        self.reuse_mout_draws = reuse_mout_draws
+        self.ess_bail_factor = ess_bail_factor
+        self.ess_bail_min_draws = ess_bail_min_draws
 
     def setup(self, simulator_instance, theta_key=None, condition_keys=None):
         if not isinstance(simulator_instance, TransformedPrior):
@@ -547,6 +568,9 @@ class FlowMatching(TorchModel):
             vratio=self.vratio, v_min_ess=self.v_min_ess, v_max_draws=self.v_max_draws,
             chain_depth=self.chain_depth, n_region=self.n_region, n_mout=self.n_mout,
             max_sample_passes=self.max_sample_passes, ess_factor=self.ess_factor,
+            propose_current=self.propose_current, propose_current_frac=self.propose_current_frac,
+            reuse_mout_draws=self.reuse_mout_draws,
+            ess_bail_factor=self.ess_bail_factor, ess_bail_min_draws=self.ess_bail_min_draws,
         )
         self._ladder = RegionLadder(ladder_config, self._load_region, self.param_dim, self.device)
 

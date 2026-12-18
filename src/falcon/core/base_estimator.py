@@ -29,6 +29,12 @@ class RoundConfig:
     max_cache_samples: int = 0
     cache_on_device: bool = False
     discard_samples: bool = False
+    # Per-step training metrics: log every N-th step (1 = every step); 0 = only the epoch means. With 0 the
+    # trainer never needs a step's loss on the host, so steps run without a device-to-host synchronisation.
+    log_every_steps: int = 1
+    # Stop after this many rejected rounds in a row that each trained on exactly the data of the round before
+    # (no new simulations, no discard sweep: a full buffer). 0 = off; patience_rounds applies either way.
+    frozen_patience_rounds: int = 0
 
 
 class BaseEstimator(ABC):

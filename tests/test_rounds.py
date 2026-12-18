@@ -392,3 +392,58 @@ def test_graceful_stop_does_not_move_the_proposal():
 
     assert model.round_end == []
     assert "groups" in trainer.published[-1] and "proposal" not in trainer.published[-1]
+
+
+def test_frozen_patience_stops_rejected_rounds_on_unchanged_data():
+    # FakeBuffer never grows: every round after the first trains on the data of the round before
+    model = ToyModel(_parabola, patience_rounds=5, frozen_patience_rounds=2)
+    trainer, _ = _train(model)
+    assert [r["accepted"] for r in trainer.history["rounds"]] == [True, False, False]
+    assert trainer.stall == 2 and trainer.frozen_stall == 2
+
+
+def test_frozen_patience_ignores_rounds_with_new_simulations():
+    class GrowingBuffer(FakeBuffer):
+        def __init__(self):
+            super().__init__()
+            self.n = 15
+
+        def get_stats(self):
+            self.n += 1  # a new simulation arrived before every round
+            return {"total_length": self.n}
+
+    model = ToyModel(_parabola, patience_rounds=3, frozen_patience_rounds=1)
+    trainer, _ = _train(model, GrowingBuffer())
+    assert [r["accepted"] for r in trainer.history["rounds"]] == [True, False, False, False]
+    assert trainer.frozen_stall == 0
+
+
+def test_per_round_checkpoint_survives_a_crash(tmp_path):
+    """With checkpoint_dir set, a crash in a later round (e.g. CUDA OOM) leaves the last promoted state on disk."""
+    class CrashingModel(ToyModel):
+        def val_step(self, batch):
+            if self.trainer.round == 2:
+                raise RuntimeError("CUDA out of memory (simulated)")
+            return super().val_step(batch)
+
+    model = CrashingModel(_parabola, patience_rounds=5)
+    trainer = _trainer(model)
+    trainer.checkpoint_dir = tmp_path
+    try:
+        trainer.run(FakeBuffer())
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the simulated crash did not happen")
+
+    resumed_model = ToyModel(_parabola)
+    resumed = RoundTrainer(resumed_model)
+    assert resumed.load(tmp_path)
+    assert (resumed.round, resumed.rounds_accepted) == (1, 1)
+    assert _best_w(resumed) == 2.0
+
+
+def test_no_per_round_checkpoint_by_default(tmp_path):
+    model = ToyModel(_parabola, max_rounds=1)
+    _train(model)
+    assert not any(tmp_path.iterdir())
