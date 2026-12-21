@@ -91,6 +91,12 @@ class LadderConfig:
     n_mout: int = 65536
     max_sample_passes: int = 64
     ess_factor: float = 4.0
+    # Speed options (all off by default: the original ladder)
+    propose_current: bool = False   # after a CONTRACT, propose O from a mixture of the current marginal flow and
+    propose_current_frac: float = 0.5  # O's own (this fraction from the current one; see RegionLadder._fill)
+    reuse_mout_draws: bool = False  # mint reuses the draws of the m_out estimate of the same round
+    ess_bail_factor: float = 0.0    # mint stops adding draws once R_ess, extrapolated linearly to v_max_draws,
+    ess_bail_min_draws: int = 262144  # stays below ess_bail_factor x v_min_ess (after ess_bail_min_draws draws)
 
 
 class FlowPair:
@@ -153,6 +159,9 @@ class RegionLadder:
         self.minted = 0
         self._pairs: Dict[str, FlowPair] = {}
         self._pool = None
+        # propose_current: {"flows": id of the region holding the proposal flows, "for": the outer region}
+        self.proposer: Optional[Dict[str, str]] = None
+        self._mout_draws = None  # reuse_mout_draws: the draws of this round's m_out estimate
 
     # ==================== Regions ====================
 
@@ -209,6 +218,10 @@ class RegionLadder:
         lw = (lqc - (torch.logaddexp(lqc, lqm) - math.log(2.0)))[finite]
         w = torch.exp(lw - lw.max())
         inside = self.cut(rid, u[finite])
+        if self.config.reuse_mout_draws:
+            inside_all = torch.zeros(len(u), dtype=torch.bool, device=u.device)
+            inside_all[finite] = inside
+            self._mout_draws = {"rid": rid, "half": half, "u": u, "lqc": lqc, "lqm": lqm, "inside": inside_all}
         return float(w[~inside].sum() / w.sum())
 
     @torch.no_grad()
@@ -231,9 +244,28 @@ class RegionLadder:
         """
         cfg = self.config
         n = cfg.n_region
-        u_m = current.sample("m", n)
-        u = torch.cat([current.sample("c", n), u_m])
-        lqc, lqm = current.log_prob("c", u), current.log_prob("m", u)
+        stash, self._mout_draws = self._mout_draws, None
+        in_parent_m = None
+        if stash is not None and stash["rid"] == parent and 0 < stash["half"] <= n:
+            # The m_out draws of this round are draws of the same mixture from the same flows: take them as the
+            # first half of each sample and draw only the rest (their membership in parent is known too)
+            h = stash["half"]
+            fc, fm = current.sample("c", n - h), current.sample("m", n - h)
+            fresh = torch.cat([fc, fm])
+            lqc_f, lqm_f = current.log_prob("c", fresh), current.log_prob("m", fresh)
+            su, slc, slm = stash["u"], stash["lqc"], stash["lqm"]
+            u_m = torch.cat([su[h:], fm])
+            u = torch.cat([su[:h], fc, u_m])
+            lqc = torch.cat([slc[:h], lqc_f[:n - h], slc[h:], lqc_f[n - h:]])
+            lqm = torch.cat([slm[:h], lqm_f[:n - h], slm[h:], lqm_f[n - h:]])
+            fm_ok = torch.isfinite(fm).all(1)
+            in_fm = torch.zeros(len(fm), dtype=torch.bool, device=fm.device)
+            in_fm[fm_ok] = self.cut(parent, fm[fm_ok])
+            in_parent_m = torch.cat([stash["inside"][h:], in_fm])
+        else:
+            u_m = current.sample("m", n)
+            u = torch.cat([current.sample("c", n), u_m])
+            lqc, lqm = current.log_prob("c", u), current.log_prob("m", u)
         finite = torch.isfinite(lqc) & torch.isfinite(lqm) & torch.isfinite(u).all(1)
         if not finite[n:].any():
             return None
@@ -256,8 +288,9 @@ class RegionLadder:
         # Prior mass by prior / q_m importance sampling, on one common set of draws
         lw = log_normal(u_m) - lqm_m
         in_cand = lqc_m > thr
-        in_parent = self.cut(parent, u_m)
+        in_parent = self.cut(parent, u_m) if in_parent_m is None else in_parent_m[ok]
         n_drawn = n
+        bailed = False
         while True:
             w = torch.exp(lw - lw.max())
             V = float(w[in_cand].sum() / w.sum())
@@ -266,6 +299,10 @@ class RegionLadder:
             # R = A / B with A inside B: both sums must be resolved
             R_ess = min(_ess(num), _ess(den))
             if R_ess >= cfg.v_min_ess or n_drawn >= cfg.v_max_draws:
+                break
+            if (cfg.ess_bail_factor > 0 and n_drawn >= cfg.ess_bail_min_draws
+                    and R_ess * cfg.v_max_draws / n_drawn < cfg.ess_bail_factor * cfg.v_min_ess):
+                bailed = True  # cannot reach v_min_ess within v_max_draws: the ladder holds either way
                 break
             u_x = current.sample("m", n)
             lqc_x, lqm_x = current.log_prob("c", u_x), current.log_prob("m", u_x)
@@ -278,12 +315,13 @@ class RegionLadder:
         stats = {
             "thr": thr, "contour": contour, "floor": floor,
             "V": V, "V_ess": _ess(w), "R": R, "R_ess": R_ess,
-            "V_cut": R * self.volume(parent), "draws": n_drawn,
+            "V_cut": R * self.volume(parent), "draws": n_drawn, "bailed": bailed,
         }
         info(
             f"[mint] leak={target_leak:.3g} thr={thr:.3f} (contour {contour:.3f}, floor {floor:.3f}"
             f"{'  FLOOR BINDS' if floor < contour else ''})  V={V:.4g} V_ess={stats['V_ess']:.0f}/{n_drawn}"
-            f"  R={R:.4g} R_ess={R_ess:.0f}"
+            f"  R={R:.4g} R_ess={R_ess:.0f}{'  (stopped early: R_ess out of reach)' if bailed else ''}"
+            f"{'  (m_out draws reused)' if in_parent_m is not None else ''}"
         )
         return stats
 
@@ -307,6 +345,8 @@ class RegionLadder:
             action = "EXPAND"
             self.inner = self.outer
             self.outer = self.stack.pop() if self.stack else PRIOR
+            # A popped region reaches beyond the current flows' data: its own stored flows propose it
+            self.proposer = None
         else:
             target = leak(cfg.x_sigma + cfg.delta_sigma)
             candidate = self.mint(current, target, self.inner)
@@ -327,6 +367,12 @@ class RegionLadder:
                 self.stack.append(self.outer)
                 self.outer = self.inner
                 self.inner = rid
+                if cfg.propose_current:
+                    # The new O was cut from the previous O, from which the current flows' training data was
+                    # drawn: the current marginal flow (stored with the new inner region) covers it and is one
+                    # ladder step closer to it than O's own marginal flow. Same target, prior truncated to O.
+                    self.proposer = {"flows": rid, "for": self.outer}
+        self._mout_draws = None
         self._collect()
         if self.outer != outer_before:
             self._pool = None
@@ -437,14 +483,39 @@ class RegionLadder:
         logw = self._pool["logw_all"]
         return _ess(torch.exp(logw - logw.max()))
 
+    def _current_pair(self, region: str) -> Optional[FlowPair]:
+        """The propose_current flows for ``region``, or None."""
+        p = self.proposer
+        if p is not None and p.get("for") == region and p.get("flows") in self.regions:
+            return self._pair(p["flows"])
+        return None
+
     def _fill(self, pool) -> None:
-        """One pass of ``n_region`` marginal-flow draws of ``O`` into the pool."""
-        pair = self._pair(pool["region"])
-        u = pair.sample("m", self.config.n_region)
+        """One pass of ``n_region`` marginal-flow draws of ``O`` into the pool.
+
+        The draws come from ``O``'s own marginal flow, weighted by prior / that flow. With ``propose_current``
+        (after a contraction) a fraction ``propose_current_frac`` of them comes from the current marginal flow
+        instead, which was trained on data of the previous, wider ``O`` and so is about one ladder step closer to
+        this ``O``: more draws land inside. Every draw is then weighted by prior / the mixture density (balance
+        heuristic), so the pool targets the prior truncated to ``O`` either way, and the weights are at most
+        1 / (1 - frac) times those of ``O``'s own flow wherever the current flow misses part of ``O``.
+        """
+        own = self._pair(pool["region"])
+        cur = self._current_pair(pool["region"])
+        n = self.config.n_region
+        k = int(round(n * self.config.propose_current_frac)) if cur is not None else 0
+        k = min(max(k, 0), n)
+        u = own.sample("m", n) if k == 0 else torch.cat([cur.sample("m", k), own.sample("m", n - k)])
         keep = torch.isfinite(u).all(1)
         keep[keep.clone()] = self.cut(pool["region"], u[keep])
         u = u[keep]
-        lqm = pair.log_prob("m", u)
+        if k == 0:
+            lqm = own.log_prob("m", u)
+        elif k == n:
+            lqm = cur.log_prob("m", u)
+        else:
+            lqm = torch.logaddexp(cur.log_prob("m", u) + math.log(k / n),
+                                  own.log_prob("m", u) + math.log((n - k) / n))
         finite = torch.isfinite(lqm)
         u, logw = u[finite], (log_normal(u) - lqm)[finite]
         pool["u"] = torch.cat([pool["u"], u])
@@ -462,13 +533,16 @@ class RegionLadder:
     def export(self, full: bool) -> Dict[str, Any]:
         """The ladder as a state tree: everything, or only what sampling needs."""
         ids = self._ids(live=not full)
-        return {
+        tree = {
             "inner": self.inner,
             "outer": self.outer,
             "stack": list(self.stack) if full else [],
             "minted": self.minted,
             "regions": {rid: self.regions[rid] for rid in ids},
         }
+        if self.proposer is not None and self.proposer["flows"] in tree["regions"]:
+            tree["proposer"] = dict(self.proposer)
+        return tree
 
     def load(self, tree: Dict[str, Any]) -> None:
         """Install a tree from ``export()``."""
@@ -477,5 +551,7 @@ class RegionLadder:
         self.stack = list(tree.get("stack", []))
         self.minted = int(tree.get("minted", 0))
         self.regions = dict(tree.get("regions", {}))
+        self.proposer = dict(tree["proposer"]) if tree.get("proposer") else None
         self._pairs = {}
         self._pool = None
+        self._mout_draws = None
